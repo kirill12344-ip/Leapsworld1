@@ -1,0 +1,354 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: debian:bullseye
+    steps:
+      - name: Compiler
+        run: apt-get update && apt-get install -y gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+      - name: Sources
+        run: |
+          mkdir -p out/lepsworld
+          cat > shims.h <<'END_H'
+          /* Замены функций Android (bionic) */
+          #ifdef __arm__
+          #define SOFT __attribute__((pcs("aapcs"))) /* Android передаёт float в целых регистрах */
+          #else
+          #define SOFT
+          #endif
+
+          static uint8_t *g_base;
+          static uint32_t g_size, g_exidx, g_exidx_n;
+
+          static int a_alog(int prio, const char *tag, const char *fmt, ...) {
+              va_list ap; va_start(ap, fmt);
+              printf("[%d %s] ", prio, tag ? tag : ""); vprintf(fmt, ap); putchar('\n');
+              va_end(ap); return 0;
+          }
+          static void a_assert2(const char *file, int line, const char *fn, const char *e) {
+              printf("ASSERT %s:%d %s: %s\n", file, line, fn, e); abort();
+          }
+          static int *a_errno(void) { return &errno; }
+
+          static char a_ctype_table[257];
+          static const char *a_ctype = a_ctype_table;
+          static void init_ctype(void) {
+              for (int c = 0; c < 128; c++)
+                  a_ctype_table[c + 1] = (isupper(c) ? 1 : 0) | (islower(c) ? 2 : 0) | (isdigit(c) ? 4 : 0) |
+                      (isspace(c) ? 8 : 0) | (ispunct(c) ? 0x10 : 0) | (iscntrl(c) ? 0x20 : 0) |
+                      (isxdigit(c) && !isdigit(c) ? 0x40 : 0) | (c == ' ' ? 0x80 : 0);
+          }
+
+          /* stdin/stdout/stderr Android: массив структур по 84 байта */
+          static char a_sF[3 * 84];
+          static FILE *fix(void *f) {
+              if (f == a_sF) return stdin;
+              if (f == a_sF + 84) return stdout;
+              if (f == a_sF + 168) return stderr;
+              return f;
+          }
+          static int a_vfprintf(void *f, const char *fmt, va_list ap) { return vfprintf(fix(f), fmt, ap); }
+          static int a_fprintf(void *f, const char *fmt, ...) {
+              va_list ap; va_start(ap, fmt); int r = vfprintf(fix(f), fmt, ap); va_end(ap); return r;
+          }
+          static int a_fputs(const char *s, void *f) { return fputs(s, fix(f)); }
+          static int a_fputc(int c, void *f) { return fputc(c, fix(f)); }
+          static int a_fflush(void *f) { return fflush(f ? fix(f) : NULL); }
+          static size_t a_fwrite(const void *p, size_t s, size_t n, void *f) { return fwrite(p, s, n, fix(f)); }
+
+          /* mutex и cond в Android занимают 4 байта: храним там указатель на настоящий объект */
+          static pthread_mutex_t *mtx(uintptr_t *slot) {
+              if (*slot < 0x10000) {
+                  pthread_mutexattr_t at; pthread_mutexattr_init(&at);
+                  if (*slot & 0x4000) pthread_mutexattr_settype(&at, PTHREAD_MUTEX_RECURSIVE);
+                  pthread_mutex_t *m = malloc(sizeof *m);
+                  pthread_mutex_init(m, &at); *slot = (uintptr_t)m;
+              }
+              return (pthread_mutex_t *)*slot;
+          }
+          static int a_mutex_init(uintptr_t *s, const long *attr) {
+              *s = (attr && (*attr & 3) == 1) ? 0x4000 : 0; mtx(s); return 0;
+          }
+          static int a_mutex_lock(uintptr_t *s) { return pthread_mutex_lock(mtx(s)); }
+          static int a_mutex_unlock(uintptr_t *s) { return pthread_mutex_unlock(mtx(s)); }
+          static int a_mutex_destroy(uintptr_t *s) {
+              if (*s >= 0x10000) { pthread_mutex_destroy((void *)*s); free((void *)*s); }
+              *s = 0; return 0;
+          }
+          static pthread_cond_t *cnd(uintptr_t *slot) {
+              if (*slot < 0x10000) {
+                  pthread_cond_t *c = malloc(sizeof *c);
+                  pthread_cond_init(c, NULL); *slot = (uintptr_t)c;
+              }
+              return (pthread_cond_t *)*slot;
+          }
+          static int a_cond_init(uintptr_t *s, const void *attr) { (void)attr; *s = 0; cnd(s); return 0; }
+          static int a_cond_wait(uintptr_t *c, uintptr_t *m) { return pthread_cond_wait(cnd(c), mtx(m)); }
+          static int a_cond_signal(uintptr_t *c) { return pthread_cond_signal(cnd(c)); }
+          static int a_cond_destroy(uintptr_t *s) {
+              if (*s >= 0x10000) { pthread_cond_destroy((void *)*s); free((void *)*s); }
+              *s = 0; return 0;
+          }
+          static int a_create(pthread_t *t, const void *attr, void *(*fn)(void *), void *arg) {
+              (void)attr; return pthread_create(t, NULL, fn, arg);
+          }
+
+          /* таблица для C++ исключений */
+          static uint32_t a_find_exidx(uint32_t pc, int *count) {
+              if (pc >= (uint32_t)(uintptr_t)g_base && pc < (uint32_t)(uintptr_t)g_base + g_size) {
+                  *count = g_exidx_n; return g_exidx;
+              }
+              *count = 0; return 0;
+          }
+
+          #define F1(n) static SOFT float a_##n(float x) { return n(x); }
+          #define F2(n) static SOFT float a_##n(float x, float y) { return n(x, y); }
+          #define D1(n) static SOFT double a_##n(double x) { return n(x); }
+          #define D2(n) static SOFT double a_##n(double x, double y) { return n(x, y); }
+          F1(sinf) F1(cosf) F1(tanf) F1(sqrtf) F1(acosf) F1(asinf) F1(floorf) F1(ceilf) F1(logf) F1(expf)
+          F2(powf) F2(fmodf) F2(atan2f)
+          D1(sin) D1(cos) D1(sqrt) D1(floor) D1(exp) D1(log) D1(log10) D1(acos)
+          D2(pow) D2(fmod) D2(atan2)
+          static SOFT double a_strtod(const char *s, char **e) { return strtod(s, e); }
+
+          static void *gl(const char *n) {
+              void *p = dlsym(RTLD_DEFAULT, n);
+              if (!p) { printf("нет %s\n", n); exit(1); }
+              return p;
+          }
+          static SOFT void a_glClearColor(float r, float g, float b, float a) {
+              ((void (*)(float, float, float, float))gl("glClearColor"))(r, g, b, a);
+          }
+          static SOFT void a_glClearDepthf(float d) { ((void (*)(float))gl("glClearDepthf"))(d); }
+          static SOFT void a_glUniform1f(int l, float x) { ((void (*)(int, float))gl("glUniform1f"))(l, x); }
+          static SOFT void a_glUniform2f(int l, float x, float y) {
+              ((void (*)(int, float, float))gl("glUniform2f"))(l, x, y);
+          }
+          static SOFT void a_glUniform3f(int l, float x, float y, float z) {
+              ((void (*)(int, float, float, float))gl("glUniform3f"))(l, x, y, z);
+          }
+          static SOFT void a_glUniform4f(int l, float x, float y, float z, float w) {
+              ((void (*)(int, float, float, float, float))gl("glUniform4f"))(l, x, y, z, w);
+          }
+
+          #define S(n) {#n, (void *)a_##n}
+          static const struct { const char *name; void *fn; } shims[] = {
+              {"__android_log_print", (void *)a_alog}, {"__assert2", (void *)a_assert2},
+              {"__errno", (void *)a_errno}, {"_ctype_", (void *)&a_ctype}, {"__sF", (void *)a_sF},
+              {"__gnu_Unwind_Find_exidx", (void *)a_find_exidx},
+              S(vfprintf), S(fprintf), S(fputs), S(fputc), S(fflush), S(fwrite),
+              {"pthread_mutex_init", (void *)a_mutex_init}, {"pthread_mutex_lock", (void *)a_mutex_lock},
+              {"pthread_mutex_unlock", (void *)a_mutex_unlock}, {"pthread_mutex_destroy", (void *)a_mutex_destroy},
+              {"pthread_cond_init", (void *)a_cond_init}, {"pthread_cond_wait", (void *)a_cond_wait},
+              {"pthread_cond_signal", (void *)a_cond_signal}, {"pthread_cond_destroy", (void *)a_cond_destroy},
+              {"pthread_create", (void *)a_create},
+              S(sinf), S(cosf), S(tanf), S(sqrtf), S(acosf), S(asinf), S(floorf), S(ceilf), S(logf), S(expf),
+              S(powf), S(fmodf), S(atan2f), S(sin), S(cos), S(sqrt), S(floor), S(exp), S(log), S(log10),
+              S(acos), S(pow), S(fmod), S(atan2), S(strtod),
+              S(glClearColor), S(glClearDepthf), S(glUniform1f), S(glUniform2f), S(glUniform3f), S(glUniform4f),
+          };
+          static void *shim(const char *n) {
+              for (size_t i = 0; i < sizeof shims / sizeof *shims; i++)
+                  if (!strcmp(shims[i].name, n)) return shims[i].fn;
+              return NULL;
+          }
+
+          /* поддельная Java-машина, нужна для JNI_OnLoad */
+          static int vm_ok(void) { return 0; }
+          static int vm_env(void *vm, void **env, int ver) { (void)vm; (void)ver; *env = NULL; return 0; }
+          static void *vm_table[8] = {0, 0, 0, (void *)vm_ok, (void *)vm_ok, (void *)vm_ok, (void *)vm_env, (void *)vm_ok};
+          static void **fake_vm = vm_table;
+
+          static void crash(int sig, siginfo_t *si, void *ctx) {
+              uintptr_t pc = 0, lr = 0;
+          #ifdef __arm__
+              pc = ((ucontext_t *)ctx)->uc_mcontext.arm_pc;
+              lr = ((ucontext_t *)ctx)->uc_mcontext.arm_lr;
+          #endif
+              printf("ПАДЕНИЕ: сигнал %d, адрес %p, pc %#lx, lr %#lx (смещения в движке: %#lx %#lx)\n",
+                     sig, si->si_addr, (long)pc, (long)lr,
+                     (long)(pc - (uintptr_t)g_base), (long)(lr - (uintptr_t)g_base));
+              _exit(2);
+          }
+          END_H
+          cat > loader.c <<'END_C'
+          /* Этап 2: загрузка, замены Android, запуск конструкторов и JNI_OnLoad. */
+          #define _GNU_SOURCE
+          #include <ctype.h>
+          #include <dlfcn.h>
+          #include <elf.h>
+          #include <errno.h>
+          #include <math.h>
+          #include <pthread.h>
+          #include <signal.h>
+          #include <stdarg.h>
+          #include <ucontext.h>
+          #include <unistd.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/mman.h>
+
+          #if defined(__arm__)
+          #define MACHINE EM_ARM
+          #define R_REL R_ARM_RELATIVE
+          #define R_ABS R_ARM_ABS32
+          #define R_GLOB R_ARM_GLOB_DAT
+          #define R_JUMP R_ARM_JUMP_SLOT
+          #else /* x86: только для проверки самого загрузчика на ПК */
+          #define MACHINE EM_386
+          #define R_REL R_386_RELATIVE
+          #define R_ABS R_386_32
+          #define R_GLOB R_386_GLOB_DAT
+          #define R_JUMP R_386_JMP_SLOT
+          #endif
+
+          #include "shims.h"
+
+          static void die(const char *msg) { fprintf(stderr, "ОШИБКА: %s\n", msg); exit(1); }
+
+          int main(int argc, char **argv) {
+              setvbuf(stdout, NULL, _IONBF, 0);
+              init_ctype();
+              struct sigaction sa = {0};
+              sa.sa_sigaction = crash;
+              sa.sa_flags = SA_SIGINFO;
+              sigaction(SIGSEGV, &sa, NULL);
+              sigaction(SIGBUS, &sa, NULL);
+              sigaction(SIGILL, &sa, NULL);
+              sigaction(SIGABRT, &sa, NULL);
+              const char *path = argc > 1 ? argv[1] : "libcocos2dcpp.so";
+              FILE *f = fopen(path, "rb");
+              if (!f) die("не открывается libcocos2dcpp.so");
+              fseek(f, 0, SEEK_END);
+              long size = ftell(f);
+              rewind(f);
+              uint8_t *file = malloc(size);
+              if (!file || fread(file, 1, size, f) != (size_t)size) die("ошибка чтения");
+              fclose(f);
+
+              Elf32_Ehdr *eh = (Elf32_Ehdr *)file;
+              if (memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_ident[EI_CLASS] != ELFCLASS32 ||
+                  eh->e_machine != MACHINE)
+                  die("архитектура библиотеки не совпадает (для R36S нужна lib/armeabi-v7a)");
+
+              Elf32_Phdr *ph = (Elf32_Phdr *)(file + eh->e_phoff);
+              Elf32_Addr top = 0;
+              for (int i = 0; i < eh->e_phnum; i++)
+                  if (ph[i].p_type == PT_LOAD && ph[i].p_vaddr + ph[i].p_memsz > top)
+                      top = ph[i].p_vaddr + ph[i].p_memsz;
+
+              uint8_t *base = mmap(NULL, top, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+              if (base == MAP_FAILED) die("mmap");
+              Elf32_Dyn *dyn = NULL;
+              for (int i = 0; i < eh->e_phnum; i++) {
+                  if (ph[i].p_type == PT_LOAD)
+                      memcpy(base + ph[i].p_vaddr, file + ph[i].p_offset, ph[i].p_filesz);
+                  if (ph[i].p_type == PT_DYNAMIC)
+                      dyn = (Elf32_Dyn *)(base + ph[i].p_vaddr);
+                  if (ph[i].p_type == 0x70000001) { /* PT_ARM_EXIDX */
+                      g_exidx = (uint32_t)(uintptr_t)(base + ph[i].p_vaddr);
+                      g_exidx_n = ph[i].p_memsz / 8;
+                  }
+              }
+              if (!dyn) die("нет PT_DYNAMIC");
+
+              Elf32_Sym *sym = NULL;
+              const char *str = NULL;
+              Elf32_Rel *rel = NULL, *plt = NULL;
+              size_t relsz = 0, pltsz = 0, initsz = 0;
+              void (**init)(void) = NULL;
+              g_base = base;
+              g_size = top;
+              for (; dyn->d_tag != DT_NULL; dyn++) {
+                  void *p = base + dyn->d_un.d_ptr;
+                  switch (dyn->d_tag) {
+                  case DT_SYMTAB: sym = p; break;
+                  case DT_STRTAB: str = p; break;
+                  case DT_REL: rel = p; break;
+                  case DT_JMPREL: plt = p; break;
+                  case DT_RELSZ: relsz = dyn->d_un.d_val; break;
+                  case DT_INIT_ARRAY: init = p; break;
+                  case DT_INIT_ARRAYSZ: initsz = dyn->d_un.d_val; break;
+                  case DT_PLTRELSZ: pltsz = dyn->d_un.d_val; break;
+                  }
+              }
+              if (!sym || !str) die("нет таблицы символов");
+
+              const char *libs[] = {"libGLESv2.so.2", "libz.so.1", "libm.so.6", "libstdc++.so.6"};
+              for (int i = 0; i < 4; i++)
+                  if (!dlopen(libs[i], RTLD_NOW | RTLD_GLOBAL))
+                      printf("нет системной библиотеки: %s\n", dlerror());
+
+              int found = 0, missing = 0, unknown = 0;
+              Elf32_Rel *tables[] = {rel, plt};
+              size_t sizes[] = {relsz, pltsz};
+              for (int t = 0; t < 2; t++) {
+                  for (size_t i = 0; i < sizes[t] / sizeof(Elf32_Rel); i++) {
+                      Elf32_Rel *r = &tables[t][i];
+                      uint32_t *where = (uint32_t *)(base + r->r_offset);
+                      unsigned type = ELF32_R_TYPE(r->r_info);
+                      Elf32_Sym *s = &sym[ELF32_R_SYM(r->r_info)];
+                      if (type == R_REL) { *where += (uint32_t)(uintptr_t)base; continue; }
+                      if (type != R_ABS && type != R_GLOB && type != R_JUMP) { unknown++; continue; }
+                      uint32_t value;
+                      if (s->st_shndx != SHN_UNDEF) {
+                          value = (uint32_t)(uintptr_t)(base + s->st_value);
+                      } else {
+                          void *host = shim(str + s->st_name);
+                          if (!host) host = dlsym(RTLD_DEFAULT, str + s->st_name);
+                          if (host) found++;
+                          else { missing++; printf("MISSING %s\n", str + s->st_name); }
+                          value = (uint32_t)(uintptr_t)host;
+                      }
+                      *where = (type == R_ABS) ? *where + value : value;
+                  }
+              }
+              printf("Загружено по адресу %p, %u байт\n", (void *)base, (unsigned)top);
+              printf("Импорты: найдено %d, не хватает %d, неизвестных релокаций %d\n",
+                     found, missing, unknown);
+              if (missing || unknown) die("остались неразрешённые импорты");
+
+              uintptr_t page = sysconf(_SC_PAGESIZE);
+              for (int i = 0; i < eh->e_phnum; i++) {
+                  if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X)) continue;
+                  uintptr_t from = (uintptr_t)(base + ph[i].p_vaddr) & ~(page - 1);
+                  uintptr_t to = (uintptr_t)(base + ph[i].p_vaddr + ph[i].p_memsz);
+                  if (mprotect((void *)from, to - from, PROT_READ | PROT_EXEC)) die("mprotect");
+              }
+              __builtin___clear_cache((char *)base, (char *)base + top);
+
+              size_t n = initsz / sizeof *init;
+              printf("Конструкторов: %u\n", (unsigned)n);
+              for (size_t i = 0; i < n; i++) {
+                  if (!init[i] || (intptr_t)init[i] == -1) continue;
+                  printf("конструктор %u (%#lx)\n", (unsigned)i, (long)((uint8_t *)init[i] - base));
+                  init[i]();
+              }
+              printf("Конструкторы выполнены\n");
+
+              int (*onload)(void *, void *) = NULL;
+              for (Elf32_Sym *s = sym + 1; (const char *)s < str; s++)
+                  if (s->st_shndx != SHN_UNDEF && !strcmp(str + s->st_name, "JNI_OnLoad"))
+                      onload = (void *)(base + s->st_value);
+              if (!onload) die("нет JNI_OnLoad");
+              printf("JNI_OnLoad -> %#x\n", onload(&fake_vm, NULL));
+              printf("ЭТАП 2 ПРОЙДЕН\n");
+              return 0;
+          }
+          END_C
+          cat > "out/Lep's World.sh" <<'END_SH'
+          #!/bin/bash
+          # Этап 1: только диагностика, результат в lepsworld/log.txt
+          cd "$(dirname "$(readlink -f "$0")")/lepsworld" || exit 1
+          chmod +x ./lwloader 2>/dev/null
+          ./lwloader ./libcocos2dcpp.so > log.txt 2>&1
+          END_SH
+      - name: Build
+        run: arm-linux-gnueabihf-gcc -O2 -Wall loader.c -o out/lepsworld/lwloader -ldl -lm -lpthread
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lepsworld-r36s
+          path: out
